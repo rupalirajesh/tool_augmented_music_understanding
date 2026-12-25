@@ -27,6 +27,7 @@ against synthetic note events (see --selftest).
   python eval_tier1_realtranscriber.py --model qwen --phenom structure,modulation --gemini-depth3
 """
 import argparse
+import fnmatch
 import glob
 import json
 import sys
@@ -39,6 +40,7 @@ EXP = GPU.parent
 sys.path.insert(0, str(GPU))
 sys.path.insert(0, str(EXP))
 sys.path.insert(0, str(EXP / "analysis"))
+sys.path.insert(0, str(EXP / "scripts"))
 from musicprobe.config import RESULTS_ROOT, EXP_ROOT  # noqa: E402
 from eval_format_sweep import QUESTION, load_gen  # noqa: E402
 from eval_format_sweep_realtool import _fmt_structure, _fmt_modulation  # noqa: E402
@@ -47,6 +49,15 @@ from musicprobe.transcribe import transcribe, confidence_text  # noqa: E402
 import transcriber_extractors as tx  # noqa: E402
 
 OUT = RESULTS_ROOT / "tier1_realtranscriber"
+# What transcribe() raises when a transcriber isn't usable on this machine
+# (missing checkpoint/env var -> RuntimeError; missing package -> Import/
+# ModuleNotFoundError; bad gin/checkpoint path -> OSError/FileNotFoundError;
+# pre-wiring NotImplementedError kept for backward compatibility). Caught
+# here so one missing transcriber degrades gracefully instead of crashing
+# the whole battery -- never caught to paper over a real bug in a transcriber
+# that IS available, only genuine unavailability.
+TRANSCRIBER_UNAVAILABLE = (NotImplementedError, RuntimeError, ImportError,
+                          ModuleNotFoundError, OSError, FileNotFoundError)
 FMT = {"structure": _fmt_structure, "modulation": _fmt_modulation}
 EXTRACT = {"structure": tx.extract_structure, "modulation": tx.extract_modulation}
 WRONG_TARGET = {
@@ -71,22 +82,89 @@ class Tier1Item:
     ground_truth: str
 
 
-def load_items(phenom: str, pattern: str) -> list[Tier1Item]:
-    """ADAPTATION POINT: wires each dataset's own ground truth into
-    Tier1Item.oracle_events. For the synthetic battery, oracle_events comes
-    straight from the MIDI used to render `results/suite_c/*.json`'s items
-    (no transcription needed, it's generated, not measured) -- read via
-    whatever this project's existing suite_c generators expose for note
-    ground truth. For GuitarSet, convert its note annotations
-    (`eval_guitarset.py`'s manifest). For MedleyDB, run
-    `real_music_medleydb.note_segments` on the melody F0 curve. Left as a
-    stub here deliberately -- wiring it requires the actual stimuli/manifests
-    only present on the pod, not fabricated mock ground truth."""
-    raise NotImplementedError(
-        "load_items needs the real per-dataset ground-truth note events -- see the "
-        "docstring above for where each dataset's annotation lives. Not stubbed with "
-        "fake data because a wrong oracle condition would silently invalidate Step 2's "
-        "perception-vs-reasoning split.")
+def _item_notes_fn(phenom: str):
+    """Returns the matching generator's item_notes(transpose, variant) ->
+    (notes_a, notes_b), the pure (no audio re-render) ground-truth note
+    computation added alongside this file specifically for Tier 1."""
+    if phenom == "structure":
+        import generate_suite_c_structure as _g
+    elif phenom == "modulation":
+        import generate_suite_c_modulation as _g
+    else:
+        raise ValueError(f"no item_notes() generator wired for phenom {phenom!r} -- "
+                         "Tier 1's scope is structure and modulation only (PHASE2_PLAN.md "
+                         "Step 6), matching the ICASSP paper's two mechanism cases.")
+    return _g.item_notes
+
+
+def load_items(phenom: str, pattern: str = "*") -> list[Tier1Item]:
+    """Real ground truth, sourced from the existing `results/suite_c/
+    {phenom}_*.json` manifests -- the same per-item-per-model-tag files the
+    ICASSP paper's own eval already produced and scored. Each file holds one
+    `item` dict (item_id/transpose/variant/audio_a/audio_b/ground_truth_a/
+    ground_truth_b); many files share the same item (one per model tag), so
+    this dedups by item_id after reading the `item` dict itself, not the
+    filename (item_ids can contain underscores, filenames can't be split
+    unambiguously).
+
+    `oracle_events` -- the TRUE note events, never a transcriber's guess --
+    comes from `generate_suite_c_{structure,modulation}.item_notes()`,
+    re-deriving the exact MIDI used to render that item's audio from its
+    (transpose, variant) pair rather than re-running fluidsynth (deterministic,
+    so this always matches the already-rendered .wav on disk; verified by
+    those generators' own --selftest, which checks transpose=0/variant=0
+    reproduces the original, already-reviewed item exactly).
+
+    Each base item yields TWO Tier1Items (`{item_id}_a`, `{item_id}_b`) --
+    the counterfactual pair the paper's paired statistics (McNemar) compare,
+    functioning as independent test cases here since each has its own
+    ground truth. `pattern` is an fnmatch filter against item_id (default:
+    everything found)."""
+    import soundfile as sf
+    note_fn = _item_notes_fn(phenom)
+    manifest_dir = RESULTS_ROOT / "suite_c"
+    seen: dict[str, dict] = {}
+    for path in sorted(manifest_dir.glob(f"{phenom}_*.json")):
+        try:
+            rec = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        item = rec.get("item") if isinstance(rec, dict) else None
+        if not item or "item_id" not in item or item["item_id"] in seen:
+            continue
+        if not fnmatch.fnmatch(item["item_id"], pattern):
+            continue
+        seen[item["item_id"]] = item
+
+    items: list[Tier1Item] = []
+    for item_id, item in sorted(seen.items()):
+        if "transpose" not in item or "variant" not in item:
+            print(f"[load_items] skipping {item_id!r}: manifest has no transpose/variant "
+                  "to regenerate ground truth from")
+            continue
+        try:
+            notes_a, notes_b = note_fn(transpose=item["transpose"], variant=item["variant"])
+        except (IndexError, KeyError, ValueError) as e:
+            print(f"[load_items] skipping {item_id!r}: can't regenerate ground-truth notes ({e})")
+            continue
+        for suffix, notes, audio_key, gt_key in (
+            ("a", notes_a, "audio_a", "ground_truth_a"),
+            ("b", notes_b, "audio_b", "ground_truth_b"),
+        ):
+            audio_rel = item.get(audio_key)
+            gt = item.get(gt_key)
+            if not audio_rel or gt is None:
+                continue
+            audio_abs = EXP_ROOT / audio_rel
+            if not audio_abs.exists():
+                print(f"[load_items] skipping {item_id}_{suffix}: audio not found at {audio_abs} "
+                      "-- regenerate it with the matching generate_suite_c_*.py script first")
+                continue
+            duration = float(sf.info(str(audio_abs)).duration)
+            items.append(Tier1Item(item_id=f"{item_id}_{suffix}", phenom=phenom,
+                                   audio_path=audio_rel, duration=duration,
+                                   oracle_events=notes, ground_truth=gt))
+    return items
 
 
 def build_conditions(phenom: str, item: Tier1Item, other_item: Tier1Item | None,
@@ -106,9 +184,9 @@ def build_conditions(phenom: str, item: Tier1Item, other_item: Tier1Item | None,
     transcript_fields = {}
     for name in transcribers:
         try:
-            events = transcribe(item.audio_path, name)
-        except NotImplementedError:
-            continue  # transcriber not yet wired on this machine -- skip, don't fake it
+            events = transcribe(EXP_ROOT / item.audio_path, name)
+        except TRANSCRIBER_UNAVAILABLE:
+            continue  # transcriber not wired/available on this machine -- skip, don't fake it
         fields, verdict, meta = EXTRACT[phenom](events, item.duration)
         transcript_fields[name] = (fields, verdict, events)
         report = FMT[phenom](fields, verdict)["F4_multifact_report"]
@@ -120,12 +198,12 @@ def build_conditions(phenom: str, item: Tier1Item, other_item: Tier1Item | None,
 
         if other_item is not None:
             try:
-                other_events = transcribe(other_item.audio_path, name)
+                other_events = transcribe(EXP_ROOT / other_item.audio_path, name)
                 other_fields, other_verdict, _ = EXTRACT[phenom](other_events, other_item.duration)
                 mismatched_report = FMT[phenom](other_fields, other_verdict)["F4_multifact_report"]
                 conds[f"mismatched_{name}"] = {"prompt_extra": mismatched_report,
                                                "with_audio": True, "depth": None}
-            except NotImplementedError:
+            except TRANSCRIBER_UNAVAILABLE:
                 pass
 
         depths = (0, 1, 2, 3) if gemini_depth3 else (0, 1, 2)

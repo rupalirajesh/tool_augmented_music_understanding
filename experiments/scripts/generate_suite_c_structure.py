@@ -35,6 +35,7 @@ from musicprobe.config import EXP_ROOT, STIMULI_DIR, available_soundfonts
 from musicprobe.generators.chords import _voice
 from musicprobe.synth import midi_notes, render_midi
 from musicprobe.suite_c_tools import section_similarity, format_section_report
+from musicprobe.theory import midi_to_freq
 
 CHORD_DUR = 1.0
 OUT_DIR = STIMULI_DIR / "suite_c" / "structure"
@@ -79,7 +80,10 @@ SECTION_VARIANTS = [
 ]
 
 
-def _render(sections, out_path: Path, tonic: int = 60, program: int = 0):
+def _compute_notes(sections, tonic: int = 60):
+    """Pure note-list computation, no audio touched -- split out of _render so
+    Tier 1's `load_items()` can get ground-truth notes for a clip that's
+    already rendered on disk without re-running fluidsynth on every item."""
     notes = []
     t = 0.25
     bounds = []
@@ -90,19 +94,41 @@ def _render(sections, out_path: Path, tonic: int = 60, program: int = 0):
                 notes.append((p, t, t + CHORD_DUR - 0.05))
             t += CHORD_DUR
         bounds.append((sec_start, t))
+    return bounds, t + 0.25, notes
+
+
+def _notes_to_events(notes) -> list[dict]:
+    return [{"onset": round(t0, 3), "dur": round(t1 - t0, 3), "hz": round(midi_to_freq(p), 2)}
+            for p, t0, t1 in sorted(notes, key=lambda n: n[1])]
+
+
+def item_notes(transpose: int = 0, variant: int = 0) -> tuple[list[dict], list[dict]]:
+    """Ground-truth note events for both versions (ABA, ABC) of an item, in
+    this project's {"onset","dur","hz"} event format -- the oracle_events
+    Tier 1's load_items() needs, without re-rendering audio that's already
+    on disk."""
+    tonic = 60 + transpose
+    sec = SECTION_VARIANTS[variant]
+    _, _, notes_a = _compute_notes([sec["A"], sec["B"], sec["A"]], tonic)
+    _, _, notes_b = _compute_notes([sec["A"], sec["B"], sec["C"]], tonic)
+    return _notes_to_events(notes_a), _notes_to_events(notes_b)
+
+
+def _render(sections, out_path: Path, tonic: int = 60, program: int = 0):
+    bounds, end_t, notes = _compute_notes(sections, tonic)
     sf_name, sf_path = list(available_soundfonts().items())[0]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     render_midi(midi_notes(notes, program=program), sf_path, out_path)
-    return bounds, t + 0.25
+    return bounds, end_t, _notes_to_events(notes)
 
 
 def build_item(item_id: str = "struct_001", transpose: int = 0, variant: int = 0) -> dict:
     tonic = 60 + transpose
     sec = SECTION_VARIANTS[variant]
 
-    bounds_a, dur_a = _render([sec["A"], sec["B"], sec["A"]],
+    bounds_a, dur_a, notes_a = _render([sec["A"], sec["B"], sec["A"]],
                               OUT_DIR / f"{item_id}_aba.wav", tonic=tonic)
-    bounds_b, dur_b = _render([sec["A"], sec["B"], sec["C"]],
+    bounds_b, dur_b, notes_b = _render([sec["A"], sec["B"], sec["C"]],
                               OUT_DIR / f"{item_id}_abc.wav", tonic=tonic)
 
     y_a, sr_a = sf.read(OUT_DIR / f"{item_id}_aba.wav")
@@ -120,6 +146,8 @@ def build_item(item_id: str = "struct_001", transpose: int = 0, variant: int = 0
         "ground_truth_b": "no, through-composed -- the third section introduces new material, it does not return to section 1",
         "tool_report_a": format_section_report(report_a),
         "tool_report_b": format_section_report(report_b),
+        "notes_a": notes_a,
+        "notes_b": notes_b,
     }
 
 

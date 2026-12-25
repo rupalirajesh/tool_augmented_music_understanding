@@ -23,6 +23,7 @@ source of truth for which clip IDs were spent on validation.
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -35,6 +36,8 @@ from musicprobe.transcribe import transcribe  # noqa: E402
 ONSET_TOL_S = 0.05
 PITCH_TOL_SEMITONES = 0.5
 OUT_DIR = RESULTS_ROOT / "transcriber_accuracy"
+MEDLEYDB_CLIP_S = 30.0  # match GuitarSet's ~30s clip length so F1 is comparable across datasets
+MEDLEYDB_SNIPPET_DIR = Path("stimuli") / "transcriber_accuracy_medleydb"  # relative to EXP_ROOT
 
 
 def _hz_to_midi(hz: float) -> float:
@@ -79,22 +82,53 @@ def run(transcriber: str, dataset: str, data_home: str | None = None, limit: int
     drifts between dataset sources."""
     clips = []  # list of (clip_id, audio_path, ref_events)
     if dataset == "guitarset":
-        gs_dir = RESULTS_ROOT / "guitarset"
-        if not gs_dir.exists():
-            raise SystemExit(f"GuitarSet results not found at {gs_dir} -- run the existing "
-                             "GuitarSet pipeline first (see experiments/results/guitarset/).")
-        raise NotImplementedError(
-            "ADAPTATION POINT: wire this against this project's existing GuitarSet manifest "
-            f"(see {gs_dir} and `eval_guitarset.py`) -- convert its note annotations into "
-            "{'onset','dur','midi'} events per clip, matching the shape note_f1 expects.")
+        import mirdata
+        data_home = data_home or os.environ.get("GUITARSET_DIR", "/workspace/guitarset")
+        if not Path(data_home).exists():
+            raise SystemExit(f"GuitarSet data not found at {data_home} -- set --data-home or "
+                             "GUITARSET_DIR to the extracted GuitarSet directory (same env var "
+                             "`eval_guitarset.py` already uses).")
+        ds = mirdata.initialize("guitarset", data_home=data_home)
+        track_ids = ds.track_ids
+        for tid in track_ids:
+            track = ds.track(tid)
+            notes = track.notes_all  # NoteData combining all 6 strings, pitch_unit="midi" already
+            if notes is None or notes.intervals is None or len(notes.intervals) == 0:
+                continue
+            ref_events = [{"onset": float(s), "dur": float(e - s), "midi": float(p)}
+                          for (s, e), p in zip(notes.intervals, notes.pitches)]
+            clips.append((tid, track.audio_mix_path, ref_events))
     elif dataset == "medleydb":
-        if data_home is None:
-            raise SystemExit("--data-home required for medleydb (path to extracted MedleyDB-Melody)")
-        raise NotImplementedError(
-            "ADAPTATION POINT: wire this against `musicprobe/real_music_medleydb.py`'s mirdata "
-            "loader -- MedleyDB's melody annotation is a continuous F0 curve, not discrete notes, "
-            "so first run it through `real_music_medleydb.note_segments` to get "
-            "{'onset','dur','hz'} reference events per clip, then compare.")
+        import mirdata
+        from musicprobe.real_music_medleydb import note_segments, _write_snippet
+        data_home = data_home or os.environ.get("MEDLEYDB_DIR")
+        if not data_home:
+            raise SystemExit("--data-home or MEDLEYDB_DIR required for medleydb "
+                             "(path to the extracted MedleyDB-Melody mirdata directory)")
+        ds = mirdata.initialize("medleydb_melody", data_home=data_home)
+        snip_dir = EXP_ROOT / MEDLEYDB_SNIPPET_DIR
+        for tid in ds.track_ids:
+            tr = ds.track(tid)
+            mel = tr.melody1  # F0Data, Hz; melody1 = single predominant melodic source
+            if mel is None:
+                continue
+            # Bound to the first MEDLEYDB_CLIP_S seconds so transcription calls stay
+            # comparable in length to GuitarSet's ~30s clips (full MedleyDB tracks run
+            # minutes long -- transcribing a whole song per item isn't what Tier 1's
+            # battery needs, and isn't what GuitarSet's existing arm does either).
+            mask = mel.times <= MEDLEYDB_CLIP_S
+            if not mask.any():
+                continue
+            segs = note_segments(mel.times[mask], mel.frequencies[mask])
+            if not segs:
+                continue
+            ref_events = [{"onset": float(s["start"]), "dur": float(s["end"] - s["start"]),
+                          "midi": float(s["midi"])} for s in segs]
+            y, sr = tr.audio
+            clip_path = snip_dir / f"{tid}_0-{int(MEDLEYDB_CLIP_S)}s.wav"
+            if not _write_snippet(y, sr, 0.0, MEDLEYDB_CLIP_S, clip_path):
+                continue
+            clips.append((tid, clip_path, ref_events))
     else:
         raise SystemExit(f"unknown --dataset {dataset!r}, expected 'guitarset' or 'medleydb'")
 
@@ -155,8 +189,9 @@ def _selftest():
     assert s_hz["f1"] == 1.0, s_hz
     print("[selftest] hz->midi fallback when 'midi' key absent: OK")
 
-    print("[selftest] ALL NOTE_F1 CHECKS PASSED (dataset loading itself needs real audio -- "
-          "see ADAPTATION POINT comments in run())")
+    print("[selftest] ALL NOTE_F1 CHECKS PASSED (dataset loading itself is wired against real "
+          "mirdata GuitarSet/MedleyDB Track attributes -- see run() -- but needs the actual "
+          "data directories and a real transcriber to execute end to end)")
 
 
 if __name__ == "__main__":

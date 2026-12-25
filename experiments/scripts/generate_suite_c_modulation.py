@@ -35,7 +35,7 @@ from musicprobe.config import EXP_ROOT, STIMULI_DIR, available_soundfonts
 from musicprobe.generators.chords import _voice
 from musicprobe.synth import midi_notes, render_midi
 from musicprobe.suite_c_tools import windowed_harmony_report, format_tool_report
-from musicprobe.theory import NOTE_NAMES
+from musicprobe.theory import NOTE_NAMES, midi_to_freq
 
 CHORD_DUR = 1.5  # seconds per bar, matches progression_id's non-blues default
 OUT_DIR = STIMULI_DIR / "suite_c" / "modulation"
@@ -61,21 +61,48 @@ BARS_9_16_AM = [(64, "dominant7"), (69, "minor"), (74, "minor"), (64, "dominant7
                 (69, "minor"), (69, "minor"), (74, "minor"), (69, "minor")]
 
 
-def _render(bars: list[tuple[int, str]], out_path: Path, program: int = 0) -> float:
+def _compute_notes(bars: list[tuple[int, str]]):
+    """Pure note-list computation, no audio touched -- split out of _render so
+    Tier 1's `load_items()` can get ground-truth notes for a clip that's
+    already rendered on disk without re-running fluidsynth on every item."""
     notes = []
     t = 0.25
     for root, quality in bars:
         for p in _voice(root, quality, 0):
             notes.append((p, t, t + CHORD_DUR - 0.1))
         t += CHORD_DUR
-    sf_name, sf_path = list(available_soundfonts().items())[0]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    render_midi(midi_notes(notes, program=program), sf_path, out_path)
-    return t + 0.25
+    return t + 0.25, notes
+
+
+def _notes_to_events(notes) -> list[dict]:
+    return [{"onset": round(t0, 3), "dur": round(t1 - t0, 3), "hz": round(midi_to_freq(p), 2)}
+            for p, t0, t1 in sorted(notes, key=lambda n: n[1])]
 
 
 def _transpose(bars: list[tuple[int, str]], semitones: int) -> list[tuple[int, str]]:
     return [(root + semitones, quality) for root, quality in bars]
+
+
+def item_notes(transpose: int = 0, variant: int = 0) -> tuple[list[dict], list[dict]]:
+    """Ground-truth note events for both versions (target_G, target_Am) of an
+    item, in this project's {"onset","dur","hz"} event format -- the
+    oracle_events Tier 1's load_items() needs, without re-rendering audio
+    that's already on disk."""
+    degrees = PROGRESSION_VARIANTS[variant]
+    bars_1_8 = _transpose([(60 + d, "major") for d in degrees], transpose)
+    bars_9_16_g = _transpose(BARS_9_16_G, transpose)
+    bars_9_16_am = _transpose(BARS_9_16_AM, transpose)
+    _, notes_a = _compute_notes(bars_1_8 + bars_9_16_g)
+    _, notes_b = _compute_notes(bars_1_8 + bars_9_16_am)
+    return _notes_to_events(notes_a), _notes_to_events(notes_b)
+
+
+def _render(bars: list[tuple[int, str]], out_path: Path, program: int = 0) -> float:
+    end_t, notes = _compute_notes(bars)
+    sf_name, sf_path = list(available_soundfonts().items())[0]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    render_midi(midi_notes(notes, program=program), sf_path, out_path)
+    return end_t, _notes_to_events(notes)
 
 
 def build_item(item_id: str = "mod_001", transpose: int = 0, variant: int = 0) -> dict:
@@ -89,8 +116,8 @@ def build_item(item_id: str = "mod_001", transpose: int = 0, variant: int = 0) -
     bars_9_16_g = _transpose(BARS_9_16_G, transpose)
     bars_9_16_am = _transpose(BARS_9_16_AM, transpose)
 
-    dur_a = _render(bars_1_8 + bars_9_16_g, OUT_DIR / f"{item_id}_target_G.wav")
-    dur_b = _render(bars_1_8 + bars_9_16_am, OUT_DIR / f"{item_id}_target_Am.wav")
+    dur_a, notes_a = _render(bars_1_8 + bars_9_16_g, OUT_DIR / f"{item_id}_target_G.wav")
+    dur_b, notes_b = _render(bars_1_8 + bars_9_16_am, OUT_DIR / f"{item_id}_target_Am.wav")
     assert abs(dur_a - dur_b) < 1e-6, "both versions must be the same length"
 
     bar_bounds = [(0.25 + i * CHORD_DUR, 0.25 + (i + 1) * CHORD_DUR) for i in range(16)]
@@ -121,6 +148,8 @@ def build_item(item_id: str = "mod_001", transpose: int = 0, variant: int = 0) -
         "tool_report_a": format_tool_report(report_a),
         "tool_report_b": format_tool_report(report_b),
         "bar9_span": bar_bounds[8],
+        "notes_a": notes_a,
+        "notes_b": notes_b,
     }
 
 
